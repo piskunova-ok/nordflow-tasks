@@ -4,6 +4,7 @@ node_modules/
 # Build output
 dist/
 dist-ssr/
+.vercel/
 
 # Local environment files
 .env
@@ -27,3 +28,5 @@ Thumbs.db
 # Supabase local state
 supabase/.branches
 supabase/.temp
+
+.vercel
