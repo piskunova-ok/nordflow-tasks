@@ -4,8 +4,8 @@
 -- Confirmed issues fixed here:
 --   1. profiles: any authenticated user could INSERT their own profile with role='admin'
 --      (profiles_insert_self + protect_profile_fields only covered UPDATE).
---   2. projects: a global manager could create projects, and a project manager could
---      reassign projects.manager_id. The approved MVP scope reserves both to admin.
+--   2. projects: a manager may create an order, but must not appoint another manager
+--      or spoof created_by; a project manager cannot reassign projects.manager_id.
 --   3. tasks: a project member allowed to create tasks could spoof created_by and assign
 --      a task to a user who has no access to the project.
 --   4. notifications: an owner could rewrite type/payload/task_id instead of only is_read.
@@ -16,10 +16,13 @@
 
 begin;
 
--- The existing SECURITY INVOKER trigger app.protect_task_fields() calls auth.user_id().
--- The auth schema is owned by cloud_admin and neondb_owner cannot grant USAGE on it,
--- so an assignee's own status change can fail with "permission denied for schema auth".
--- Run that trigger as its owner instead (it only validates NEW/OLD and calls helpers).
+-- The auth schema is owned by cloud_admin and neondb_owner cannot grant USAGE on it.
+-- Any SECURITY INVOKER function or RLS expression that calls auth.user_id() as
+-- authenticated therefore fails or evaluates as null. Run the helpers that need it
+-- as their owner instead; they only read the caller's JWT subject.
+alter function app.current_user_id() security definer;
+alter function app.current_user_id() set search_path = pg_catalog, public, app;
+
 alter function app.protect_task_fields() security definer;
 alter function app.protect_task_fields() set search_path = pg_catalog, public, app;
 
@@ -56,13 +59,38 @@ before insert on public.profiles
 for each row execute function app.protect_profile_insert();
 
 -- ---------------------------------------------------------------------------
--- 2. Projects: creation is admin-only; manager_id is admin-only to change.
+-- 2. Projects: manager may create own order; manager_id is admin-only to change.
 -- ---------------------------------------------------------------------------
+
+-- INSERT ... RETURNING (used by the Data API) evaluates SELECT policies on the new
+-- row, and can_access_project() cannot see that row yet. Let a manager read a
+-- project they own directly, so creating an order returns its row.
+drop policy if exists projects_select on public.projects;
+create policy projects_select on public.projects
+for select to authenticated
+using (
+  app.is_active_user()
+  and (
+    app.is_admin()
+    or manager_id = app.current_user_id()
+    or app.can_access_project(id)
+  )
+);
 
 drop policy if exists projects_insert on public.projects;
 create policy projects_insert on public.projects
 for insert to authenticated
-with check (app.is_active_user() and app.is_admin());
+with check (
+  app.is_active_user()
+  and (
+    app.is_admin()
+    or (
+      app.current_role() = 'manager'::public.app_role
+      and manager_id = app.current_user_id()
+      and created_by = app.current_user_id()
+    )
+  )
+);
 
 create or replace function app.protect_project_fields()
 returns trigger
