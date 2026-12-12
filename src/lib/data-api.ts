@@ -53,6 +53,11 @@ export type TaskComment = {
   created_at: string
 }
 
+export type ProjectMember = {
+  project_id: string
+  user_id: string
+}
+
 export type ProjectInput = Pick<Project, 'name' | 'description' | 'status' | 'manager_id' | 'start_date' | 'due_date' | 'allow_member_task_creation'> & {
   created_by: string
 }
@@ -92,6 +97,7 @@ const taskColumns =
   'id,number,task_key,project_id,title,description,status,priority,assignee_id,created_by,due_date,tags,created_at,updated_at,completed_at'
 const profileColumns = 'id,email,full_name,role,is_active'
 const commentColumns = 'id,task_id,author_id,body,created_at'
+const memberColumns = 'project_id,user_id'
 
 export async function listProjects(): Promise<Project[]> {
   const client = requireClient()
@@ -130,6 +136,14 @@ export async function updateTask(id: string, patch: Partial<TaskInput> & { statu
 export async function listProfiles(): Promise<Profile[]> {
   const client = requireClient()
   return run<Profile[]>(client.from('profiles').select(profileColumns).order('full_name', { ascending: true }))
+}
+
+export async function listProjectMembers(projectId: string): Promise<string[]> {
+  const client = requireClient()
+  const rows = await run<ProjectMember[]>(
+    client.from('project_members').select(memberColumns).eq('project_id', projectId),
+  )
+  return rows.map((row) => row.user_id)
 }
 
 export async function listComments(taskId: string): Promise<TaskComment[]> {

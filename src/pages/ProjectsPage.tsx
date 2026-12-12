@@ -8,6 +8,7 @@ import {
   createTask,
   listComments,
   listProfiles,
+  listProjectMembers,
   listProjects,
   listTasks,
   updateProject,
@@ -22,6 +23,16 @@ import {
   type TaskStatus,
 } from '../lib/data-api'
 import { dataConfigError, isDataConfigured } from '../lib/neon-data'
+import {
+  assigneeCandidates,
+  canChangeProjectManager,
+  canCreateProject,
+  canCreateTask,
+  canManageProject,
+  canUpdateTask,
+  managerCandidates,
+  viewerFromProfile,
+} from '../lib/permissions'
 import {
   formatDate,
   isOverdue,
@@ -66,6 +77,8 @@ export function ProjectsPage() {
   const [taskFormOpen, setTaskFormOpen] = useState(false)
   const [editingTaskId, setEditingTaskId] = useState<string | null>(null)
   const [taskForm, setTaskForm] = useState(emptyTaskForm)
+  const [projectMemberIds, setProjectMemberIds] = useState<string[]>([])
+  const [membersLoading, setMembersLoading] = useState(false)
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null)
   const [comments, setComments] = useState<TaskComment[]>([])
   const [commentText, setCommentText] = useState('')
@@ -113,6 +126,16 @@ export function ProjectsPage() {
   const boardTasks = tasks.filter((task) => task.project_id === selectedProjectId)
   const selectedTask = tasks.find((task) => task.id === selectedTaskId) ?? null
 
+  // Role always comes from the current user's row in public.profiles (Neon),
+  // never from client-side input. Unknown/missing profile means least privilege.
+  const currentProfile = user ? profiles.find((profile) => profile.id === user.id) ?? null : null
+  const viewer = viewerFromProfile(currentProfile)
+  const mayCreateProject = canCreateProject(viewer)
+  const mayPickManager = canChangeProjectManager(viewer)
+  const mayCreateTask = selectedProject !== null && canCreateTask(viewer, selectedProject)
+  const mayUpdateSelectedTask = (task: Task): boolean =>
+    selectedProject !== null && canUpdateTask(viewer, selectedProject, task)
+
   function profileLabel(id: string | null): string {
     if (!id) {
       return 'Не назначен'
@@ -140,7 +163,7 @@ export function ProjectsPage() {
     setProjectFormOpen(true)
   }
 
-  function openTaskForm(task?: Task): void {
+  async function openTaskForm(task?: Task): Promise<void> {
     if (!selectedProjectId) {
       return
     }
@@ -160,6 +183,16 @@ export function ProjectsPage() {
         : emptyTaskForm,
     )
     setTaskFormOpen(true)
+    setProjectMemberIds([])
+    setMembersLoading(true)
+
+    try {
+      setProjectMemberIds(await listProjectMembers(selectedProjectId))
+    } catch (loadError) {
+      setError(messageOf(loadError))
+    } finally {
+      setMembersLoading(false)
+    }
   }
 
   async function saveProject(event: FormEvent<HTMLFormElement>): Promise<void> {
@@ -168,25 +201,44 @@ export function ProjectsPage() {
       return
     }
 
+    const editedProject = editingProjectId
+      ? projects.find((project) => project.id === editingProjectId) ?? null
+      : null
+    const maySave = editingProjectId
+      ? editedProject !== null && canManageProject(viewer, editedProject)
+      : mayCreateProject
+
+    if (!maySave) {
+      setError('Недостаточно прав для этого действия.')
+      return
+    }
+
     setBusy(true)
     setError(null)
 
-    const values: ProjectInput = {
+    const values = {
       name: projectForm.name.trim(),
       description: projectForm.description.trim() || null,
       status: projectForm.status,
-      manager_id: projectForm.managerId || user.id,
       start_date: projectForm.startDate || null,
       due_date: projectForm.dueDate || null,
       allow_member_task_creation: projectForm.allowMemberTaskCreation,
-      created_by: user.id,
     }
 
     try {
       if (editingProjectId) {
-        await updateProject(editingProjectId, values)
+        const patch: Partial<ProjectInput> = { ...values }
+        // Only an administrator may touch manager_id; for everyone else the
+        // column is omitted so protect_project_fields never sees a change.
+        if (mayPickManager) {
+          patch.manager_id = projectForm.managerId || null
+        }
+        await updateProject(editingProjectId, patch)
       } else {
-        await createProject(values)
+        // projects_insert requires manager_id = created_by = current user
+        // for a manager; an administrator may appoint someone else.
+        const managerId = mayPickManager ? projectForm.managerId || user.id : user.id
+        await createProject({ ...values, manager_id: managerId, created_by: user.id })
       }
       setProjectFormOpen(false)
       setEditingProjectId(null)
@@ -200,7 +252,19 @@ export function ProjectsPage() {
 
   async function saveTask(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault()
-    if (!user || !selectedProjectId) {
+    if (!user || !selectedProjectId || !selectedProject) {
+      return
+    }
+
+    const editedTask = editingTaskId
+      ? tasks.find((task) => task.id === editingTaskId) ?? null
+      : null
+    const maySave = editingTaskId
+      ? editedTask !== null && mayUpdateSelectedTask(editedTask)
+      : canCreateTask(viewer, selectedProject)
+
+    if (!maySave) {
+      setError('Недостаточно прав для этого действия.')
       return
     }
 
@@ -233,7 +297,7 @@ export function ProjectsPage() {
   }
 
   async function changeTaskStatus(task: Task, status: TaskStatus): Promise<void> {
-    if (task.status === status) {
+    if (task.status === status || !mayUpdateSelectedTask(task)) {
       return
     }
 
@@ -299,14 +363,22 @@ export function ProjectsPage() {
                 >
                   К проектам
                 </button>
-                <button className="button button--primary" onClick={() => openTaskForm()} type="button">
-                  Новая задача
-                </button>
+                {mayCreateTask && (
+                  <button
+                    className="button button--primary"
+                    onClick={() => void openTaskForm()}
+                    type="button"
+                  >
+                    Новая задача
+                  </button>
+                )}
               </>
             ) : (
-              <button className="button button--primary" onClick={() => openProjectForm()} type="button">
-                Новый проект
-              </button>
+              mayCreateProject && (
+                <button className="button button--primary" onClick={() => openProjectForm()} type="button">
+                  Новый проект
+                </button>
+              )
             )}
           </div>
         }
@@ -366,18 +438,24 @@ export function ProjectsPage() {
               </label>
               <label className="field">
                 <span className="field__label">Руководитель</span>
-                <select
-                  className="input"
-                  onChange={(event) => setProjectForm({ ...projectForm, managerId: event.target.value })}
-                  value={projectForm.managerId}
-                >
-                  <option value="">Текущий пользователь</option>
-                  {profiles.map((profile) => (
-                    <option key={profile.id} value={profile.id}>
-                      {profile.full_name || profile.email}
-                    </option>
-                  ))}
-                </select>
+                {mayPickManager ? (
+                  <select
+                    className="input"
+                    onChange={(event) => setProjectForm({ ...projectForm, managerId: event.target.value })}
+                    value={projectForm.managerId}
+                  >
+                    <option value="">Не назначен</option>
+                    {managerCandidates(profiles, projectForm.managerId || null).map((profile) => (
+                      <option key={profile.id} value={profile.id}>
+                        {profile.full_name || profile.email}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <select className="input" disabled value={user?.id ?? ''}>
+                    <option value={user?.id ?? ''}>{profileLabel(user?.id ?? null)}</option>
+                  </select>
+                )}
               </label>
               <label className="field">
                 <span className="field__label">Начало</span>
@@ -454,11 +532,17 @@ export function ProjectsPage() {
                 <span className="field__label">Исполнитель</span>
                 <select
                   className="input"
+                  disabled={membersLoading}
                   onChange={(event) => setTaskForm({ ...taskForm, assigneeId: event.target.value })}
                   value={taskForm.assigneeId}
                 >
                   <option value="">Не назначен</option>
-                  {profiles.map((profile) => (
+                  {assigneeCandidates(
+                    selectedProject,
+                    profiles,
+                    projectMemberIds,
+                    taskForm.assigneeId || null,
+                  ).map((profile) => (
                     <option key={profile.id} value={profile.id}>
                       {profile.full_name || profile.email}
                     </option>
@@ -530,13 +614,15 @@ export function ProjectsPage() {
                 <article className="project-card" key={project.id}>
                   <div className="project-card__top">
                     <span className="badge badge--soft">{projectStatusLabels[project.status]}</span>
-                    <button
-                      className="button button--secondary button--small"
-                      onClick={() => openProjectForm(project)}
-                      type="button"
-                    >
-                      Изменить
-                    </button>
+                    {canManageProject(viewer, project) && (
+                      <button
+                        className="button button--secondary button--small"
+                        onClick={() => openProjectForm(project)}
+                        type="button"
+                      >
+                        Изменить
+                      </button>
+                    )}
                   </div>
                   <h3>{project.name}</h3>
                   <p className="project-card__description">{project.description || 'Описание не добавлено.'}</p>
@@ -587,51 +673,61 @@ export function ProjectsPage() {
                     {columnTasks.length === 0 ? (
                       <p className="board-empty">Перетащите задачу сюда</p>
                     ) : (
-                      columnTasks.map((task) => (
-                        <article
-                          className="task-card"
-                          draggable
-                          key={task.id}
-                          onClick={() => void openComments(task.id)}
-                          onDragStart={(event) => event.dataTransfer.setData('text/plain', task.id)}
-                        >
-                          <div className="task-card__top">
-                            <span className="badge badge--soft">{task.task_key}</span>
-                            <span className={`priority priority--${task.priority}`}>
-                              {taskPriorityLabels[task.priority]}
-                            </span>
-                          </div>
-                          <h4>{task.title}</h4>
-                          <p className="task-card__meta">
-                            <Icon name="user" size={14} /> {profileLabel(task.assignee_id)}
-                          </p>
-                          <p className={`task-card__meta${isOverdue(task.due_date) && task.status !== 'done' ? ' is-overdue' : ''}`}>
-                            <Icon name="clock" size={14} /> {formatDate(task.due_date)}
-                          </p>
-                          <select
-                            aria-label="Статус задачи"
-                            className="input input--compact"
-                            disabled={busy}
-                            onClick={(event) => event.stopPropagation()}
-                            onChange={(event) => void changeTaskStatus(task, event.target.value as TaskStatus)}
-                            value={task.status}
+                      columnTasks.map((task) => {
+                        const mayEditTask = mayUpdateSelectedTask(task)
+
+                        return (
+                          <article
+                            className="task-card"
+                            draggable={mayEditTask}
+                            key={task.id}
+                            onClick={() => void openComments(task.id)}
+                            onDragStart={
+                              mayEditTask
+                                ? (event) => event.dataTransfer.setData('text/plain', task.id)
+                                : undefined
+                            }
                           >
-                            {taskStatuses.map((item) => (
-                              <option key={item} value={item}>{taskStatusLabels[item]}</option>
-                            ))}
-                          </select>
-                          <button
-                            className="button button--secondary button--small button--block"
-                            onClick={(event) => {
-                              event.stopPropagation()
-                              openTaskForm(task)
-                            }}
-                            type="button"
-                          >
-                            Изменить
-                          </button>
-                        </article>
-                      ))
+                            <div className="task-card__top">
+                              <span className="badge badge--soft">{task.task_key}</span>
+                              <span className={`priority priority--${task.priority}`}>
+                                {taskPriorityLabels[task.priority]}
+                              </span>
+                            </div>
+                            <h4>{task.title}</h4>
+                            <p className="task-card__meta">
+                              <Icon name="user" size={14} /> {profileLabel(task.assignee_id)}
+                            </p>
+                            <p className={`task-card__meta${isOverdue(task.due_date) && task.status !== 'done' ? ' is-overdue' : ''}`}>
+                              <Icon name="clock" size={14} /> {formatDate(task.due_date)}
+                            </p>
+                            <select
+                              aria-label="Статус задачи"
+                              className="input input--compact"
+                              disabled={busy || !mayEditTask}
+                              onClick={(event) => event.stopPropagation()}
+                              onChange={(event) => void changeTaskStatus(task, event.target.value as TaskStatus)}
+                              value={task.status}
+                            >
+                              {taskStatuses.map((item) => (
+                                <option key={item} value={item}>{taskStatusLabels[item]}</option>
+                              ))}
+                            </select>
+                            {mayEditTask && (
+                              <button
+                                className="button button--secondary button--small button--block"
+                                onClick={(event) => {
+                                  event.stopPropagation()
+                                  void openTaskForm(task)
+                                }}
+                                type="button"
+                              >
+                                Изменить
+                              </button>
+                            )}
+                          </article>
+                        )
+                      })
                     )}
                   </div>
                 </div>
